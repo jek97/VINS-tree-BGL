@@ -1,0 +1,159 @@
+TREE CONSTRUCTION AND MATCHING - NOTES
+======================================
+(notes from a code-review session on branch claude/vins-fusion-refactor-5gWFK)
+
+Terminology used in FeatureManager::addFeatureTreeCheckParallax (feature_manager.cpp):
+  CA = a matched node in the current (observed) tree
+  CB = nearest matched ancestor of CA in the observed tree (walking toward the root)
+  MA, MB = the corresponding nodes in the model tree
+  "ancestor" = closer to the root. The root of a skeleton is the lowest endpoint in the
+  image (findRoot), i.e. the trunk base; edges go parent -> child, upward along the tree.
+
+
+1. THE CRASH (SIGABRT, exit code -6, at frame_count=21 during initialization)
+------------------------------------------------------------------------------
+What happened (from log.txt):
+  - After addFeatureTreeCheckParallax at frame 21, model tree 6 had 90 nodes but 112
+    edges (a tree must have 89), several multi-parent nodes and the cycle
+    174 -> 187 -> 215 -> 212 -> 174. All earlier model forests were valid trees.
+  - rebuildLastModelForest copied the broken tree into last_model_forest.
+  - At the next forest, trackForest -> evaluate_fd(last_model_forest) ->
+    boost::topological_sort threw boost::not_a_dag (cycle). Uncaught -> std::terminate
+    -> SIGABRT. The log ends with the "VN forest" dump; the "trackForest" block that
+    should follow is missing.
+
+Root cause: PART 3 (path reordering) of addFeatureTreeCheckParallax.
+  1. Planning: for every CA, path CB->...->CA (observed) and MB->...->MA (model) are
+     stored in path_map BEFORE any modification.
+  2. Rewiring, per pair: remove the model edges along the stored path MB->...->MA,
+     sort intermediates (observed + model) by distance from MB, chain
+     MB -> sorted intermediates -> MA.
+  When several CAs share the same CB their model paths overlap. The first pair rewires
+  the shared segment, the next pair still uses its stale stored path: its remove_edge
+  calls miss edges that no longer exist, but its add_edge calls succeed.
+
+  Example: model MB -> X -> Y -> MA1 and Y -> Z -> MA2.
+    Pair 1 (MB,X,Y,MA1), sorting gives Y before X:
+      removes MB->X, X->Y, Y->MA1 ; adds MB->Y, Y->X, X->MA1     (still a tree)
+    Pair 2 (stale path MB,X,Y,Z,MA2), sorting gives X before Y:
+      tries to remove MB->X, X->Y (not found), removes Y->Z, Z->MA2 ;
+      adds MB->X, X->Y, Y->Z, Z->MA2
+    -> X has two parents (Y and MB), X->Y and Y->X form a cycle.
+  boost::add_edge does not refuse parallel edges or cycles, so nothing complains here.
+
+  Side effects of the same code:
+    - an observed intermediate shared by two pairs got a NEW model vertex per pair
+      (duplicate model nodes for the same point);
+    - MB got the same frame observation appended once per pair (duplicate ICP residuals).
+
+Fix applied:
+    - recompute the model path MB->MA from the CURRENT topology right before rewiring;
+      if MA is no longer below MB, leave topology as is but still append the
+      observations of MB and MA;
+    - an observed intermediate already converted to a model vertex is not duplicated;
+    - observations are appended to MB / MA at most once per frame (has_frame check);
+    - new_t_feature_num now also counts nodes added in PART 1 and PART 3.
+
+
+2. "NO TREE POINTS EXTRACTED" IN THE LOG DURING INITIALIZATION
+---------------------------------------------------------------
+The line "FM buffer update ... tree: new_nodes=0" from frame 3 onward was wrong:
+new_t_feature_num was only incremented for UNMATCHED trees (prev_idx == -1). Nodes added
+to matched trees (PART 1 and PART 3) were not counted, so once every tree was matched
+the counter read 0 while the model kept growing (e.g. tree 0: 16 -> 46 nodes).
+Fixed (counted now). Note: it also feeds filtered_new_t_feature_num.
+
+The "E o forest tracking stats ... TREE: avg 0 n 0/N" line is correct: it counts nodes
+observed in the current frame with >= 3 observations, which is 0 in the first frames.
+
+
+3. POINTS LEFT ALONE IN THE FIRST PASS
+---------------------------------------
+Point 1 - matched nodes that may not receive the new observation (NOT changed, see 4.)
+  The tracker copies the model id into a matched node and increments track_cnt, but the
+  estimator appends the observation (tree_per_frame) only:
+    - in PART 2, if the node is a topological violation;
+    - in PART 3, if the node is the MB or MA of some pair.
+  A matched CA whose walk toward the root reaches the root without meeting a matched
+  ancestor (in obs or model) is skipped (cb_vd < 0 || mb_vd < 0). It gets an observation
+  only if it is the CB of another consistent pair.
+  Consequences: lost ICP constraint for that frame; tracker and estimator disagree
+  (track_cnt grows, tree_per_frame does not); the node takes longer (or never) to reach
+  the 3 observations needed to be optimized.
+
+Point 2 - keyframe selection (FIXED)
+  a) long_t_track_num was never incremented (always 0), so
+     x_k = long_track_num + long_t_track_num ignored tree tracks; the plateau /
+     X_effective_max / noise estimate / accumulator_timer logic only reacted to visual
+     features. filtered_long_t_track_num was also always 0.
+     Fix: after the tree update, count model nodes observed in the current frame with
+     at least 4 observations (same rule as long_track_num).
+  b) the parallax test divided by parallax_num, which is 0 when only tree parallax
+     samples exist -> NaN -> is_keyframe silently false.
+     Fix: average parallax in pixels over both kinds of features:
+       (FOCAL_LENGTH * parallax_sum + parallax_tree_sum) / (parallax_num + parallax_tree_num) >= 300
+     last_average_parallax stores this value.
+     NOTE: the old code ADDED the visual average and the tree average; when both are
+     present the new value is about half, so 300 is effectively stricter and may need
+     retuning. 300 is hard-coded; keyframe_parallax / keyframe_tree_parallax from the
+     config are not used in this function.
+
+Point 3 - no sanity check on tree validity (kept as is by choice, to avoid per-frame
+  overhead). A check "every node has <= 1 parent and edges == nodes - 1" after
+  addFeatureTreeCheckParallax would point directly at the frame/tree that broke.
+
+
+4. POINT 1 IN DETAIL - TRUNK EXAMPLE (no code change)
+------------------------------------------------------
+Chain: R (base) -> T1 -> T2 -> S (first split) -> branches. S is matched.
+
+  * T1 matched AND model T1 is the first matched ancestor of model S:
+      consistent pair (CB=T1, CA=S). PART 3 appends observations to T1 and S.
+      T2 (unmatched, between them) becomes a NEW model node, slotted by distance among
+      the model nodes already between T1 and S.                            -> OK
+  * T1 matched but in the model the first matched ancestor of S is a different node:
+      S is a topological violation: PART 2 appends its observation, topology unchanged.
+      T1 gets an observation only if it is the CB of another consistent pair.
+  * T1 itself (its walk toward the root reaches R, unmatched):
+      skipped as CA (cb_vd < 0). It gets its observation ONLY because it is the CB of
+      the S pair. Without a matched descendant using it as CB, T1 gets nothing.
+  * R unmatched (below the lowest match):
+      NEVER added. PART 1 only adds unmatched nodes that have a matched ancestor;
+      R is "above all matches". If the trunk base becomes visible later, it never enters
+      the model unless one of its points gets matched.
+  * R matched:
+      T1 has a matched ancestor -> pair (R, T1) -> both handled correctly.
+
+Summary: matched points closer to the root ARE updated correctly when they are the CB
+of a consistent pair. Gaps: (a) unmatched base segment below the lowest match is never
+added; (b) a matched node with no matched ancestor that nobody uses as CB gets no
+observation (its unmatched descendants are still added by PART 1 and attached to it).
+
+Design detail: in PART 3 every UNMATCHED point between two matches becomes a NEW model
+node, even if the model already has a node for the same physical point that simply was
+not matched this frame. Model trunk segments between matches can become denser every
+frame, with near-duplicate points interleaved by distance.
+
+
+5. SKELETONIZATION - CONNECTED COMPONENTS
+------------------------------------------
+vins_node.cpp skeletonize() (around lines 1970-2006): for each mask,
+cv::connectedComponents on the thinned skeleton; for each component findRoot gives its
+lowest endpoint pixel; the component whose root has the largest image y (lowest in the
+image) is kept. Only ONE component per mask is kept, and it is the LOWEST, not the
+biggest. If an occlusion splits canopy and trunk in the mask, only the trunk-side
+component survives, regardless of size.
+
+
+6. OTHER CHANGES IN THE SAME SESSION
+-------------------------------------
+  - initFramePoseByPnP (PnP/ICP pose blend during initialization):
+      weights are now inversely proportional to the condition numbers,
+      w_pnp = c_icp / (c_pnp + c_icp), w_icp = c_pnp / (c_pnp + c_icp)
+      (previously "1 - icp_coef" / "1 - pnp_coef" made the other weight always 1, and
+      the formula gave almost all the weight to the worse-conditioned estimate when the
+      two condition numbers were close); final_t_mag now uses t_mag_icp for the ICP term
+      (was t_mag_pnp twice).
+  - trackForest logs "camera_pose (world frame) p=(...) R=[...]" (R_wc = last_R*ric,
+    p_wc = last_R*tic + last_P, the pose used to place cur_forest in the world);
+    ~/Desktop/forest_visualizer.py draws it as a dot + axis triad + trail.

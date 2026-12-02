@@ -73,8 +73,8 @@ public:
     void evaluate_fd(ObservedForest &forest);
     int hammingDistance(const std::vector<uint8_t>& fd_brief1, const std::vector<uint8_t>& fd_brief2);
     pair<double, vector<pair<pair<string, string>, double>>> isomorphism(ObservedTree tree_0, ObservedTree tree_1);
-    void match(string node_0, string node_1, ObservedTree& graph_0, ObservedTree& graph_1, vector<pair<double, pair<string, string>>>& final_matches);
-    ObservedTree subtree(const ObservedTree& tree, const string& node_id);
+    void match(string node_0, string node_1, ObservedTree& graph_0, ObservedTree& graph_1, vector<pair<double, pair<string, string>>>& final_matches, bool include_root = false);
+    ObservedTree subtree(const ObservedTree& tree, const string& node_id, bool include_root = false);
     ObservedTree extended_subtree(const ObservedTree& tree, const string& node_id);
     pair<vector<vector<double>>, vector<vector<double>>> tree_bipartite_capacity_cost_evaluation(const ObservedTree& graph_L, const ObservedTree& graph_R);
     class BpMatcher

@@ -289,14 +289,42 @@ bool FeatureManager::addFeatureTreeCheckParallax(int frame_count, const double h
                 int mb_vd = find_model_vd(cb_id);
                 if (mb_vd < 0) continue;
 
-                for (auto &[p_obs, p_model] : pairs) {
+                for (auto &[p_obs, p_model_stale] : pairs) {
                     // p_obs  = [cb_vd, ..., ca_vd]  (obs_tree vds)
-                    // p_model = [mb_vd, ..., ma_vd]  (model_tree vds)
-                    if (p_obs.size() < 2 || p_model.size() < 2) continue;
+                    if (p_obs.size() < 2 || p_model_stale.size() < 2) continue;
 
                     int cb_vd  = p_obs.front();
                     int ca_vd  = p_obs.back();
-                    int ma_vd  = p_model.back();
+                    int ma_vd  = p_model_stale.back();
+
+                    // Recompute the model path MB -> MA on the CURRENT topology.
+                    // Pairs sharing the same CB have overlapping model paths: an earlier
+                    // pair may already have rewired the shared segment, so the path
+                    // stored in path_map can be stale. Using it would remove edges that
+                    // no longer exist and add duplicates -> multi-parent nodes / cycles.
+                    vector<int> p_model = {ma_vd};
+                    {
+                        bool reached_mb = false;
+                        int curr = ma_vd;
+                        const size_t max_steps = boost::num_vertices(model_tree);
+                        for (size_t step = 0; step < max_steps; ++step) {
+                            auto [ie, ie_end] = boost::in_edges(curr, model_tree);
+                            if (ie == ie_end) break;               // reached root
+                            curr = (int)boost::source(*ie, model_tree);
+                            p_model.push_back(curr);
+                            if (curr == mb_vd) { reached_mb = true; break; }
+                        }
+                        if (!reached_mb) {
+                            // MA no longer below MB: leave topology as is, but still record
+                            // the new observations of the two matched endpoints.
+                            if (!model_tree[mb_vd].has_frame(frame_count))
+                                model_tree[mb_vd].tree_per_frame.emplace_back(obs_tree[cb_vd], td, frame_count);
+                            if (!model_tree[ma_vd].has_frame(frame_count))
+                                model_tree[ma_vd].tree_per_frame.emplace_back(obs_tree[ca_vd], td, frame_count);
+                            continue;
+                        }
+                        std::reverse(p_model.begin(), p_model.end()); // [mb_vd, ..., ma_vd]
+                    }
 
                     // Anchor positions used for distance computation.
                     Eigen::Vector3d cb_pos(obs_tree[cb_vd].x, obs_tree[cb_vd].y, obs_tree[cb_vd].z);
@@ -314,6 +342,10 @@ bool FeatureManager::addFeatureTreeCheckParallax(int frame_count, const double h
                     for (int k = 1; k < (int)p_obs.size() - 1; ++k) {
                         int vd = p_obs[k];
                         path_obs_intermediates.insert(vd);
+                        // Already turned into a model vertex by an earlier pair (shared
+                        // segment): it is placed once only, never duplicated. If it lies on
+                        // this model path it is picked up below as a model intermediate.
+                        if (obs_to_model_vd.count(vd)) continue;
                         Eigen::Vector3d pos(obs_tree[vd].x, obs_tree[vd].y, obs_tree[vd].z);
                         intermediates.push_back({false, vd, -1, (pos - cb_pos).norm()});
                     }
@@ -347,6 +379,7 @@ bool FeatureManager::addFeatureTreeCheckParallax(int frame_count, const double h
                             int new_mvd = (int)boost::add_vertex(mn, model_tree);
                             obs_to_model_vd[inter.orig_vd] = new_mvd;
                             inter.model_vd = new_mvd;
+                            new_t_feature_num++;
                         }
                     }
 
@@ -358,9 +391,13 @@ bool FeatureManager::addFeatureTreeCheckParallax(int frame_count, const double h
                     }
                     boost::add_edge(prev_mvd, ma_vd, model_tree);
 
-                    // Append new observations to both endpoint model nodes.
-                    model_tree[mb_vd].tree_per_frame.emplace_back(obs_tree[cb_vd], td, frame_count);
-                    model_tree[ma_vd].tree_per_frame.emplace_back(obs_tree[ca_vd], td, frame_count);
+                    // Append new observations to both endpoint model nodes (once per frame:
+                    // MB is shared by every pair with the same CB, and an MA can also be
+                    // the MB of another pair).
+                    if (!model_tree[mb_vd].has_frame(frame_count))
+                        model_tree[mb_vd].tree_per_frame.emplace_back(obs_tree[cb_vd], td, frame_count);
+                    if (!model_tree[ma_vd].has_frame(frame_count))
+                        model_tree[ma_vd].tree_per_frame.emplace_back(obs_tree[ca_vd], td, frame_count);
                 }
             }
 
@@ -401,6 +438,7 @@ bool FeatureManager::addFeatureTreeCheckParallax(int frame_count, const double h
                     mn.tree_per_frame.emplace_back(on, td, frame_count);
                     int new_mvd = (int)boost::add_vertex(mn, model_tree);
                     obs_to_model_vd[v] = new_mvd;
+                    new_t_feature_num++;
 
                     // Connect to parent using the resolved model vd.
                     auto [ie, ie_end] = boost::in_edges(v, obs_tree);
@@ -416,6 +454,19 @@ bool FeatureManager::addFeatureTreeCheckParallax(int frame_count, const double h
             last_t_track_num++;
         }
     }
+
+    // long tree tracks: nodes observed in the current frame with at least 4 observations
+    // (same criterion as long_track_num for the visual features). Observations are
+    // appended in frame order, so the last one tells if the node was seen in this frame.
+    for (const auto &model_tree : t_feature)
+        for (int v = 0; v < (int)boost::num_vertices(model_tree); ++v)
+        {
+            const ModelNode &node = model_tree[v];
+            if (!node.tree_per_frame.empty() &&
+                node.tree_per_frame.back().frame == frame_count &&
+                node.tree_per_frame.size() >= 4)
+                long_t_track_num++;
+        }
 
     ///// LOG /////
     std::ostringstream oss1;
@@ -555,11 +606,17 @@ bool FeatureManager::addFeatureTreeCheckParallax(int frame_count, const double h
     }
     else
     {
-        ROS_DEBUG("parallax_sum: %lf, parallax_num: %d", parallax_sum, parallax_num);
-        ROS_DEBUG("current parallax: %lf", parallax_sum / parallax_num * FOCAL_LENGTH);
-        last_average_parallax = parallax_sum / parallax_num * FOCAL_LENGTH;
+        // average parallax [pixels] over visual AND tree features: visual parallax is in
+        // normalized coordinates (x FOCAL_LENGTH -> pixels), tree parallax is already in pixels.
+        // The denominator counts both, so it is never zero here (checked above).
+        const double avg_parallax_px = (FOCAL_LENGTH * parallax_sum + parallax_tree_sum) /
+                                       (parallax_num + parallax_tree_num);
+        ROS_DEBUG("parallax_sum: %lf, parallax_num: %d, parallax_tree_sum: %lf, parallax_tree_num: %d",
+                  parallax_sum, parallax_num, parallax_tree_sum, parallax_tree_num);
+        ROS_DEBUG("current parallax: %lf", avg_parallax_px);
+        last_average_parallax = avg_parallax_px;
 
-        bool is_keyframe = (FOCAL_LENGTH * (parallax_sum / parallax_num)) + (parallax_tree_num ? parallax_tree_sum / parallax_tree_num : 0.0) >= 300;
+        bool is_keyframe = avg_parallax_px >= 300;
         oss2 << stats_str(is_keyframe ? "Keyframe(parallax)" : "No Keyframe") << std::endl << par_str() << std::endl;
         logMessage(oss2.str());
         ///// LOG /////
@@ -1409,26 +1466,14 @@ void FeatureManager::initFramePoseByPnP(int frameCnt, Vector3d Ps[], Matrix3d Rs
                 double icp_coef = 0.0;
                 double pnp_coef = 0.0;
                 // considerations: bigger the conditional number less weight we should attribute to that component
-                if(cond_num_pnp > cond_num_icp) // if the pnp algorithm is worst posed then the icp one
+                // weights inversely proportional to the condition numbers, normalized to sum to 1:
+                //   w_pnp = (1/c_pnp) / (1/c_pnp + 1/c_icp) = c_icp / (c_pnp + c_icp)
+                // continuous in both condition numbers and equal to 0.5/0.5 when they coincide
+                if((cond_num_pnp != cond_num_icp) || ((cond_num_pnp < 1e6) && (cond_num_icp < 1e6)))
                 {
-                    // evaluate proportional coeficents
-                    pnp_coef = (cond_num_icp / cond_num_pnp);
-                    icp_coef = 1 - icp_coef;
-                    
-                }
-                else if(cond_num_icp > cond_num_pnp) // if the icp algorithm is worst posed then the pnp one
-                {
-                    // evaluate proportional coeficents
-                    icp_coef = (cond_num_pnp / cond_num_icp);
-                    pnp_coef = 1 - pnp_coef;
-                    
-
-                }
-                else if((cond_num_pnp < 1e6) && (cond_num_icp < 1e6)) // if both the problems are not hill posed
-                {
-                    // evaluate proportional coeficents
-                    pnp_coef = 0.5;
-                    icp_coef = 0.5;
+                    const double cond_sum = cond_num_pnp + cond_num_icp;
+                    pnp_coef = cond_num_icp / cond_sum;
+                    icp_coef = cond_num_pnp / cond_sum;
                 }
                 else // both the problems are hill posed
                 {
@@ -1442,7 +1487,7 @@ void FeatureManager::initFramePoseByPnP(int frameCnt, Vector3d Ps[], Matrix3d Rs
 
                 // mix the translation vector
                 Eigen::Vector3d final_t_unit = (icp_coef * t_unit_icp + pnp_coef * t_unit_pnp).normalized();
-                double final_t_mag = icp_coef * t_mag_pnp + pnp_coef * t_mag_pnp;
+                double final_t_mag = icp_coef * t_mag_icp + pnp_coef * t_mag_pnp;
                 PCam_final = final_t_mag * final_t_unit;
                 
                 // trans to w_T_imu

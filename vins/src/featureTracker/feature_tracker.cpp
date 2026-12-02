@@ -632,8 +632,13 @@ void FeatureTracker::evaluate_fd(ObservedForest& forest)
     }
 }
 
-ObservedTree FeatureTracker::subtree(const ObservedTree& tree, const string& node_id)
+ObservedTree FeatureTracker::subtree(const ObservedTree& tree, const string& node_id, bool include_root)
 {
+    // include_root = false (default): descendants of node_id only (node_id excluded).
+    // include_root = true: node_id is part of the subtree too, with its edges to its children.
+    // NOTE: include_root must be used only for the top-level call of match(); in the recursive
+    // calls node_id is an already matched node and including it would make match() select the
+    // same pair again -> infinite recursion.
     using VD = boost::graph_traits<ObservedTree>::vertex_descriptor;
 
     // Locate the root vertex by ex_id.
@@ -648,22 +653,22 @@ ObservedTree FeatureTracker::subtree(const ObservedTree& tree, const string& nod
     const VD root_vd = *root_it;
 
     ObservedTree sub;
-    std::unordered_map<VD, VD> vd_map; // source VD -> sub VD (excludes root)
+    std::unordered_map<VD, VD> vd_map; // source VD -> sub VD (root only if include_root)
 
     // BFS: collect all descendants, add as vertices to sub.
-    // Root itself is excluded (matches original behaviour).
+    // Root itself is excluded unless include_root is set.
     std::queue<VD> q;
     q.push(root_vd);
     while (!q.empty()) {
         VD cur = q.front(); q.pop();
-        if (cur != root_vd)
+        if (include_root || cur != root_vd)
             vd_map[cur] = boost::add_vertex(tree[cur], sub);
         for (auto e : boost::make_iterator_range(boost::out_edges(cur, tree)))
             q.push(boost::target(e, tree));
     }
 
-    // Add edges between descendant vertices (edges from root to its direct
-    // children are excluded because root is not in vd_map).
+    // Add edges between the collected vertices (edges from root to its direct
+    // children are included only if include_root, i.e. if root is in vd_map).
     for (const auto& [src_vd, sub_src] : vd_map) {
         for (auto e : boost::make_iterator_range(boost::out_edges(src_vd, tree))) {
             auto jt = vd_map.find(boost::target(e, tree));
@@ -760,7 +765,9 @@ pair<vector<vector<double>>, vector<vector<double>>> FeatureTracker::tree_bipart
             double topological_distance = (cur_topological_fd - prev_topological_fd).norm();
 
             // final distance
-            double custom_dist = (dist_2d * ((prev_depth + cur_depth) / 2)) + topological_distance;
+            // multiplicative combination: the topological distance scales the geometric one, the +1
+            // keeps the geometric distance meaningful when the topology is identical (distance 0)
+            double custom_dist = (dist_2d * ((prev_depth + cur_depth) / 2)) * (1.0 + topological_distance);
             // double custom_dist = (p_0_w - p_1_w).norm() + topological_distance;
             cost_mat[i + 1][nL + 1 + j] = custom_dist;
 
@@ -961,10 +968,13 @@ void FeatureTracker::removeNode(const string& node_id, ObservedTree& graph)
     boost::remove_vertex(v, graph);  // then remove the vertex (renumbers VDs >= v)
 }
 
-void FeatureTracker::match(string node_0, string node_1, ObservedTree& graph_0, ObservedTree& graph_1, vector<pair<double, pair<string, string>>>& final_matches)
+void FeatureTracker::match(string node_0, string node_1, ObservedTree& graph_0, ObservedTree& graph_1, vector<pair<double, pair<string, string>>>& final_matches, bool include_root)
 {
-    ObservedTree sub_0 = subtree(graph_0, node_0);
-    ObservedTree sub_1 = subtree(graph_1, node_1);
+    // include_root = true only for the top-level call (from isomorphism, node_0/node_1 = tree roots):
+    // the roots enter the candidate pool and stay there until matched (as in Siddiqi et al.).
+    // Recursive calls below use the default (false): node_0/node_1 are the pair just matched.
+    ObservedTree sub_0 = subtree(graph_0, node_0, include_root);
+    ObservedTree sub_1 = subtree(graph_1, node_1, include_root);
 
     while(boost::num_vertices(sub_0) > 0 && boost::num_vertices(sub_1) > 0)
     {
@@ -1002,17 +1012,66 @@ void FeatureTracker::match(string node_0, string node_1, ObservedTree& graph_0, 
             return;
         }
         
+        // Descendant sets D(u), D(v) of the pair just matched, taken BEFORE the recursion
+        // (the recursion removes matched nodes and their edges from graph_0/graph_1).
+        // As in Siddiqi et al., once (u, v) is matched, D(u) <-> D(v) is a closed subproblem:
+        // after the recursion returns, every node of D(u) and D(v) is removed from the current
+        // pools, matched or not. Unmatched leftovers (one side ran out first) stay unmatched
+        // instead of going back into the outer pool, where they could be matched to nodes
+        // outside D(v) / D(u). Each recursion level does this with its own sets, so the
+        // closing propagates outward as the recursion unwinds.
+        vector<string> desc_u, desc_v;
+        {
+            ObservedTree d_u = subtree(graph_0, mc_match.second.first);
+            ObservedTree d_v = subtree(graph_1, mc_match.second.second);
+            for (auto vd : boost::make_iterator_range(boost::vertices(d_u))) desc_u.push_back(d_u[vd].ex_id);
+            for (auto vd : boost::make_iterator_range(boost::vertices(d_v))) desc_v.push_back(d_v[vd].ex_id);
+        }
+
         // call again matching on the subtree rooted at the new minimum cost matching
         match(mc_match.second.first, mc_match.second.second, graph_0, graph_1, final_matches);
-        
+
         // remove the nodes aready present in the final matching list
         for(const auto& m : final_matches)
-        {   
+        {
             removeNode(m.second.first, graph_0);
             removeNode(m.second.first, sub_0);
             removeNode(m.second.second, graph_1);
             removeNode(m.second.second, sub_1);
         }
+
+        // close the subproblem D(u) <-> D(v): drop its unmatched leftovers from the pools
+        for (const auto& id : desc_u) { removeNode(id, graph_0); removeNode(id, sub_0); }
+        for (const auto& id : desc_v) { removeNode(id, graph_1); removeNode(id, sub_1); }
+
+        // TODO (open issue, sibling branches): the split above only enforces
+        // D(u) <-> D(v). Pairs between nodes that are both OUTSIDE the split are still
+        // allowed even when inconsistent with earlier matches, e.g. a node in a sibling
+        // branch of u matched to an ancestor of v, or an ancestor of u matched to a
+        // non-ancestor of v. The paper (Siddiqi et al. 1999, Sec. 3.5/3.7) allows them too
+        // ("does not enforce level consistency of matched nodes") and relies on best-first
+        // selection plus the topological term in the weight C(u,v)*||chi(u)-chi(v)||^2,
+        // with max-cardinality MIN-weight matching (same structure as our min-cost max-flow)
+        // and infinite weight for incompatible pairs (we have no gating). Possible hard fix:
+        // allow (a, b) only if, for every matched (w, x), a is an ancestor of w <=> b is
+        // an ancestor of x (pre/post-order numbering on the original trees).
+        //
+        // Downstream (FeatureManager::addFeatureTreeCheckParallax), the structure is protected
+        // but the data is not:
+        //  1. topological violation (nearest matched ancestors differ): topology kept, but the
+        //     observation IS appended to the model node (PART 2). This is intended: either tree
+        //     can have wrong topology (occlusions, skeletonization spurs, branch points moving),
+        //     and ICP only needs a geometric correspondence. Caveat: max-flow forces a partner
+        //     and there is no gating, so a leftover can be matched to a poor candidate.
+        //     Idea: keep the observation of a violation only if
+        //     the world-frame distance model<->observed is below a threshold (e.g.
+        //     outliers_rejection_threshold); note tree_loss_function = HuberLoss(100) gives
+        //     almost no robustness at metre-scale residuals.
+        //  2. the check is local (nearest matched ancestor only): consistent-looking errors pass
+        //     as consistent and drive PART 3 rewiring, e.g. two sibling branches swapped
+        //     entirely, or a match shifted by one node along the same branch.
+        //  3. if either walk reaches the root without a matched ancestor, the pair is not
+        //     checked at all (and gets no observation unless it is the CB of another pair).
     }
     
     return;
@@ -1036,7 +1095,8 @@ pair<double, vector<pair<pair<string, string>, double>>> FeatureTracker::isomorp
     const string node_1 = tree_1[*std::find_if(vs1_begin, vs1_end,
         [&](VD v){ return boost::in_degree(v, tree_1) == 0; })].ex_id;
 
-    match(node_0, node_1, tree_0, tree_1, matches);
+    // top-level call: roots included in the first candidate pool
+    match(node_0, node_1, tree_0, tree_1, matches, true);
 
 
     // evaluate final match total cost
@@ -1187,6 +1247,16 @@ pair<double, vector<pair<int, ObservedTree>>> FeatureTracker::trackForest(double
             oss << "=========================================================================\n"
                 << "trackForest  t=" << std::setprecision(15) << _cur_time << "\n";
 
+            // camera pose in world frame (same transform used below to project cur_forest)
+            {
+                const Eigen::Matrix3d R_wc = last_R * last_ric;
+                const Eigen::Vector3d p_wc = last_R * last_tic + last_P;
+                oss << "  camera_pose (world frame)  p=(" << p_wc.x() << ", " << p_wc.y() << ", " << p_wc.z() << ")"
+                    << " R=[" << R_wc(0,0) << " " << R_wc(0,1) << " " << R_wc(0,2)
+                    << " "    << R_wc(1,0) << " " << R_wc(1,1) << " " << R_wc(1,2)
+                    << " "    << R_wc(2,0) << " " << R_wc(2,1) << " " << R_wc(2,2) << "]\n";
+            }
+
             oss << "  cur_forest (world frame)  trees=" << cur_forest.size() << "\n";
             for (size_t i = 0; i < cur_forest.size(); ++i)
             {
@@ -1247,7 +1317,10 @@ pair<double, vector<pair<int, ObservedTree>>> FeatureTracker::trackForest(double
         for(size_t i = 0; i < cur_forest.size(); ++i)
             for(size_t j = 0; j < last_model_forest.size(); ++j)
             {
-                tree_matches[i][j] = isomorphism(cur_forest[i], last_model_forest[j]);
+                // model tree as graph_L (world frame), cur tree as graph_R (camera frame), as
+                // expected by tree_bipartite_capacity_cost_evaluation. Node pairs returned are
+                // therefore (model ex_id, cur ex_id).
+                tree_matches[i][j] = isomorphism(last_model_forest[j], cur_forest[i]);
             }
 
         auto [capacity, cost] = forest_bipartite_capacity_cost_evaluation(tree_matches);
@@ -1278,8 +1351,8 @@ pair<double, vector<pair<int, ObservedTree>>> FeatureTracker::trackForest(double
                 const ObservedTree& model_tree = last_model_forest[filtered_matches[i].first];
                 for (const auto& match : filtered_matches[i].second)
                 {
-                    const int model_vd = find_vd(model_tree,    match.first.second);
-                    const int cur_vd   = find_vd(cur_forest[i], match.first.first);
+                    const int model_vd = find_vd(model_tree,    match.first.first);   // pair = (model ex_id, cur ex_id)
+                    const int cur_vd   = find_vd(cur_forest[i], match.first.second);
                     if (model_vd < 0 || cur_vd < 0) continue;
 
                     const ObservedNode& pn = model_tree[model_vd];
@@ -1394,8 +1467,8 @@ pair<double, vector<pair<int, ObservedTree>>> FeatureTracker::trackForest(double
                 const ObservedTree& model_tree = last_model_forest[filtered_matches[i].first];
                 for (const auto& match : filtered_matches[i].second)
                 {
-                    const int model_vd = find_vd(model_tree,    match.first.second);
-                    const int cur_vd   = find_vd(cur_forest[i], match.first.first);
+                    const int model_vd = find_vd(model_tree,    match.first.first);   // pair = (model ex_id, cur ex_id)
+                    const int cur_vd   = find_vd(cur_forest[i], match.first.second);
                     if (model_vd < 0 || cur_vd < 0) continue;
 
                     cv::arrowedLine(match_img_,

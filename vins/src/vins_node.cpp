@@ -1,3 +1,4 @@
+#include <atomic>
 #include "vins_node.h"
 
 using namespace std::chrono_literals;
@@ -350,6 +351,23 @@ class VinsNode : public rclcpp::Node, public std::enable_shared_from_this<VinsNo
         std::thread image_thread;
         std::thread tree_thread;
         double last_msg_t = 0;
+
+        // skip the first SKIP_FIRST_FRAMES frames received by the node (counted in the image
+        // callbacks, one per synchronized set of images, before any downsampling)
+        static constexpr int SKIP_FIRST_FRAMES = 40;
+        std::atomic<int> received_frames_cnt{0};
+
+        // returns true if the current received frame must be discarded
+        bool skipInitialFrame()
+        {
+            const int n = ++received_frames_cnt; // 1-based index of the frame just received
+            if (n <= SKIP_FIRST_FRAMES)
+            {
+                ROS_INFO("skipping received frame %d/%d", n, SKIP_FIRST_FRAMES);
+                return true;
+            }
+            return false;
+        }
 
         void image_processing()
         {
@@ -2221,7 +2239,11 @@ class VinsNode : public rclcpp::Node, public std::enable_shared_from_this<VinsNo
         }
 
         void stereo_img_mono_tree_sync_cb(const sensor_msgs::msg::Image::ConstSharedPtr & img0_msg, const sensor_msgs::msg::Image::ConstSharedPtr & imgc_msg, const sensor_msgs::msg::Image::ConstSharedPtr & imgd_msg)
-        {   
+        {
+            // discard the first SKIP_FIRST_FRAMES frames received
+            if (skipInitialFrame())
+                return;
+   
             // process timestamps
             double time_0 = img0_msg->header.stamp.sec + img0_msg->header.stamp.nanosec * (1e-9);
             double time_c = imgc_msg->header.stamp.sec + imgc_msg->header.stamp.nanosec * (1e-9);
@@ -2276,7 +2298,11 @@ class VinsNode : public rclcpp::Node, public std::enable_shared_from_this<VinsNo
         }
         
         void stereo_img_tree_sync_cb(const sensor_msgs::msg::Image::ConstSharedPtr & img0_msg, const sensor_msgs::msg::Image::ConstSharedPtr & img1_msg, const sensor_msgs::msg::Image::ConstSharedPtr & imgc_msg, const sensor_msgs::msg::Image::ConstSharedPtr & imgd_msg)
-        {   
+        {
+            // discard the first SKIP_FIRST_FRAMES frames received
+            if (skipInitialFrame())
+                return;
+   
             // process timestamps
             double time_0 = img0_msg->header.stamp.sec + img0_msg->header.stamp.nanosec * (1e-9);
             double time_1 = img1_msg->header.stamp.sec + img1_msg->header.stamp.nanosec * (1e-9);
@@ -2473,7 +2499,11 @@ class VinsNode : public rclcpp::Node, public std::enable_shared_from_this<VinsNo
         }
 
         void stereo_img_sync_cb(const sensor_msgs::msg::Image::ConstSharedPtr & img0_msg, const sensor_msgs::msg::Image::ConstSharedPtr & img1_msg)
-        {   
+        {
+            // discard the first SKIP_FIRST_FRAMES frames received
+            if (skipInitialFrame())
+                return;
+   
             // process timestamps
             double time_0 = img0_msg->header.stamp.sec + img0_msg->header.stamp.nanosec * (1e-9);
             double time_1 = img1_msg->header.stamp.sec + img1_msg->header.stamp.nanosec * (1e-9);
@@ -2512,6 +2542,10 @@ class VinsNode : public rclcpp::Node, public std::enable_shared_from_this<VinsNo
 
         void img0_only_callback(const sensor_msgs::msg::Image::SharedPtr img0_msg)
         {
+            // discard the first SKIP_FIRST_FRAMES frames received
+            if (skipInitialFrame())
+                return;
+
             // process timestamps
             double time = img0_msg->header.stamp.sec + img0_msg->header.stamp.nanosec * (1e-9);
 
