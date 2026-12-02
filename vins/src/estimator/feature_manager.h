@@ -108,6 +108,16 @@ class TreePerFrame
         cur_td = td;
         frame = _frame_count;
     }
+    // from the BGL observed node (sliding-window-only pipeline: nodes merged by id)
+    TreePerFrame(const ObservedNode &_node, double td, int _frame_count)
+    {
+        point = Vector3d(_node.x, _node.y, _node.z);
+        velocity = Vector3d(_node.v_x, _node.v_y, _node.v_z);
+        n = Vector3d::Zero(); // direction to parent not available in ObservedNode (only used by ICP point-to-line)
+        track_cnt = _node.track_cnt;
+        cur_td = td;
+        frame = _frame_count;
+    }
     double cur_td;
     int frame;
     Vector3d point, velocity, n;

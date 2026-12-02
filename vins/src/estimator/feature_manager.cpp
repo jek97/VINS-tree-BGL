@@ -147,10 +147,13 @@ bool FeatureManager::addFeatureTreeCheckParallax(int frame_count, const double h
     int new_t_feature_num = 0; // number of new feature encountered  with the current frame
     int long_t_track_num = 0; // number of features that has been already encountered in the previous frames, for at least 4 frames
     oss << "tree features: " << std::endl;
-    for (auto &id_t_pts : tree.second)
-    {   
-        //std::cout << id_t_pts.id << " ";
-        TreePerFrame t_per_fra(id_t_pts, td, frame_count); // add the tree point (with x, y, z, v_x, v_y, v_z, fd, parent, sons) in the t_per_frame variable together with the time offset td
+    // sliding-window-only pipeline: every node of every observed tree is merged by id into
+    // t_feature (like the visual features); the tree structure is used only for matching
+    for (const auto &[prev_idx, obs_tree] : tree.second)
+    for (int v = 0; v < (int)boost::num_vertices(obs_tree); ++v)
+    {
+        const ObservedNode &id_t_pts = obs_tree[v];
+        TreePerFrame t_per_fra(id_t_pts, td, frame_count); // add the tree point (with x, y, z, v_x, v_y, v_z) in the t_per_frame variable together with the time offset td
         int feature_id = id_t_pts.id; // get the feature_id
         auto it = find_if(t_feature.begin(), t_feature.end(), [feature_id](const TreePerId &it) 
                       {
@@ -163,8 +166,15 @@ bool FeatureManager::addFeatureTreeCheckParallax(int frame_count, const double h
             t_feature.back().tree_per_frame.push_back(t_per_fra); // in this tree feature, under the tree_per_frame field add the point data (x, y, z, v_x, v_y, v_z, parents, sons)
             new_t_feature_num++; // increase the number of new feature encountered  with the current frame
         }
+        else if (it->tree_per_frame.back().frame == frame_count) // id already observed in this frame
+        {
+            // at most one observation per node per frame (same guard as has_frame(frame_count) in
+            // the model-forest pipeline): a duplicate id in one frame means an id-assignment error
+            // upstream; keep the first observation, never stack two in the same frame
+            oss << "    WARNING duplicate feature " << feature_id << " in frame " << frame_count << ", observation skipped" << std::endl;
+        }
         else if (it->feature_id == feature_id) // if the tree feature was already in the feature vector
-        {   
+        {
             oss << "    old feature " << feature_id << " add observation" << std::endl;
             it->tree_per_frame.push_back(t_per_fra); // in this tree feature, under the tree_per_frame field add the point data (x, y, z, v_x, v_y, v_z, parents, sons) obtained in the current frame
             last_t_track_num++; // increase the number of features that has been already found in the previous frames
